@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers import AutoModel
 from transformers.modeling_outputs import TokenClassifierOutput
 
@@ -57,3 +58,37 @@ class TransformerNER(nn.Module):
 
     def gradient_checkpointing_disable(self):
         self.encoder.gradient_checkpointing_disable()
+
+
+class TransformerNERDocHead(TransformerNER):
+    def __init__(self, model_name, num_labels=3, pooling_layers=4, dropout=0.1, doc_loss_weight=0.1):
+        super().__init__(model_name, num_labels, pooling_layers, dropout)
+        self.doc_head = nn.Linear(2 * self.encoder.config.hidden_size, 1)
+        self.doc_loss_weight = doc_loss_weight
+        self.last_doc_logits = None
+
+    def forward(self, input_ids, attention_mask=None, labels=None):
+        outputs = self.encoder(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            output_hidden_states=True
+        )
+
+        hidden = self.pooling(outputs.hidden_states)
+        hidden = self.dropout(hidden)
+        logits = self.classifier(hidden)
+
+        features = hidden.float()
+        mask = attention_mask.unsqueeze(-1).bool()
+        mean = (features * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
+        maximum = features.masked_fill(~mask, -1e4).max(dim=1).values
+        doc_logits = self.doc_head(torch.cat([mean, maximum], dim=-1)).squeeze(-1)
+        self.last_doc_logits = doc_logits.detach()
+
+        loss = None
+        if labels is not None:
+            loss = self.loss_fn(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+            has_location = (labels > 0).any(dim=1).float()
+            doc_loss = F.binary_cross_entropy_with_logits(doc_logits, has_location)
+            loss = loss + self.doc_loss_weight * doc_loss
+        return TokenClassifierOutput(loss=loss, logits=logits)
