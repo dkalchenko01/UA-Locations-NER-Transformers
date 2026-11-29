@@ -39,7 +39,7 @@ We identified missing locations, incorrect boundaries and irrelevant labels in t
 - Manually resolved the remaining annotation errors
 - Preserved the original texts, row IDs and train, validation and holdout splits
 
-## mDeBERTa-v3-base
+## mDeBERTa-v3
 
 **Notebook:** `04_mdeberta_v3_base_clean.ipynb`
 
