@@ -41,7 +41,7 @@ We identified missing locations, incorrect boundaries and irrelevant labels in t
 
 ## mDeBERTa-v3
 
-**Notebook:** `04_mdeberta_v3_base_clean.ipynb`
+**Notebook:** `04_mdeberta_v3.ipynb`
 
 - Fine-tuned the last 8 encoder layers on 100k reannotated texts (80k Ukrainian, 20k russian).
 - Last hidden state with a linear classification head, cross-entropy loss, AdamW and linear learning rate scheduling over 3 epochs.
