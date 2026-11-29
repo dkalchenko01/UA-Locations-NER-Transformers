@@ -38,3 +38,12 @@ We identified missing locations, incorrect boundaries and irrelevant labels in t
 - Reannotated 1,156,850 Ukrainian and russian texts using GPT-4.1-mini via Azure OpenAI
 - Manually resolved the remaining annotation errors
 - Preserved the original texts, row IDs and train, validation and holdout splits
+
+## mDeBERTa-v3-base
+
+**Notebook:** `04_mdeberta_v3_base_clean.ipynb`
+
+- Fine-tuned the last 8 encoder layers on 100k reannotated texts (80k Ukrainian, 20k russian).
+- Last hidden state with a linear classification head, cross-entropy loss, AdamW and linear learning rate scheduling over 3 epochs.
+- Optimized BIO decoding, entity merging, post-processing and confidence thresholds on a 5k validation subset, followed by threshold tuning on the manually labeled sample (labeling_sample).
+- Best Kaggle public F1: **0.64674** (Viterbi decoding, v4_combined post-processing, mean confidence, threshold 0.97).
