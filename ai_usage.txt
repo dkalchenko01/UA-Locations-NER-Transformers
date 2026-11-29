@@ -292,3 +292,464 @@ Keep sha256_file, _git_info, log_evaluation and log_kaggle_result unchanged. We 
 This way, Trainer handles the training process, while our experiment tracking module remains responsible for experiment metadata, final evaluation results, optional checkpoint uploads and Kaggle scores.
 
 Make sure to enable the W&B integration in TrainingArguments and explicitly specify the checkpoint selection metric in the notebook.
+
+
+
+
+окей дивись, давай тепер зробимо конфіг для нашої mdeberta. хочу щоб всі основні параметри моделі і навчання були в одному місці, щоб потім коли будемо робити різні експерименти я могла просто змінювати їх там
+додаю файл що в мене поки є
+
+Пропоную для першого експерименту таку конфігурацію:
+config = {    "model": "mdeberta_v3_base",    "model_name": "microsoft/mdeberta-v3-base",    "architecture": "last_hidden_state",    "dropout": 0.1,    "label_to_id": {"O": 0, "B-LOC": 1, "I-LOC": 2},    "seed": 17,    "sources": ["uk", "ru"],    "max_length": 512,    "batch_size": 16,    "eval_batch_size": 32,    "gradient_accumulation_steps": 4,    "trainable_encoder_layers": 8,    "encoder_lr": 2e-5,    "head_lr": 1e-4,    "optimizer": "adamw_torch",    "weight_decay": 0.01,    "scheduler": "linear",    "warmup_ratio": 0.1,    "max_grad_norm": 1.0,    "epochs": 3,    "early_stopping_patience": 2,    "environment": ENVIRONMENT,    "manifest_name": "validation_manifest_v2",    "reannotated": True,    "decoding": "viterbi_lines",    "postprocessing_version": "v5",    "loss": "cross_entropy"}set_seed(config["seed"])
+
+Для baseline залишаємо простий classification head, навчаємо останні 8 шарів encoder та використовуємо AdamW із linear scheduler.
+Також я б одразу додала декілька параметрів, які знадобляться для майбутніх архітектурних експериментів:
+config.update({    "pooling_layers": 4,    "layer_lr_decay": 1.0,    "label_smoothing": 0.0,    "class_weights": None,    "focal_gamma": 2.0,    "gradient_log_steps": 100})
+
+Поки що вони не змінюватимуть нашу базову архітектуру та loss function, але дозволять надалі експериментувати з Weighted Layer Pooling, layer-wise learning rate decay та альтернативними loss functions через конфігурацію.
+
+
+
+
+слухай я все-таки не хочу тренувати на всьому датасеті для початку. може візьмемо десь 100к текстів? бо я бачила трішки результати колег інших, в них даних ще менше, а результати по метрикам гарні. і валідейшн під час навчання теж зменшимо, бо мені здається інакше ми дуже довго будемо чекати. але хочу мати можливість потім легко повернутись до повного датасету. порадь як гарно це в кофігу зробити
+
+Так, для початкових експериментів це має сенс. Пропоную взяти 80k українських та 20k російських текстів, а також використовувати окремі validation та calibration subsets.
+Додай до config:
+config.update({    "train_limit_per_source": {        "uk": 80000,        "ru": 20000    },    "eval_subset_size": 10000,    "calibration_size": 5000,    "experiment": "E01_100k"})
+
+Якщо захочемо тренуватися на повному датасеті, достатньо буде встановити:
+config["train_limit_per_source"] = None
+
+За умови, що реалізуємо sampling відповідно до цього параметра.
+Я б також додала окремі перемикачі для експорту predictions:
+config.update({    "export_full_validation": False,    "export_holdout": False})RUN_CALIBRATION = True
+
+Для швидких експериментів можемо вимикати повний експорт. Коли потрібно буде передати результати для ensemble, просто встановимо обидва параметри у True.
+
+
+
+
+мені ще треба зберігали конфігурацію експерименту на драйв. і може ще якусь інфу про середовище в якому воно тренувалось, щоб якщо я потім захочу переранити якийсь експеримент то могла мати плюс мінус ті самі результати. що тут має сенс зберігати?  Я б зберігала два окремі JSON-файли:
+* config.json — архітектура, hyperparameters та параметри preprocessing.  
+* provenance.json — версії бібліотек, Git commit, Python, CUDA та GPU.  
+Для першого достатньо:
+(backup_dir / "config.json").write_text(    json.dumps(config, indent=2))
+
+Для другого пропоную таку реалізацію:
+import platformfrom importlib.metadata import versionpackages = [    "torch",    "transformers",    "tokenizers",    "datasets",    "accelerate",    "numpy",    "pandas",    "pyarrow",    "wandb"]provenance = {    "run_id": run_id,    "seed": config["seed"],    "git_revision": git_revision,    "git_branch": branch,    "python": platform.python_version(),    "packages": {        package: version(package)        for package in packages    },    "device": str(device),    "cuda": torch.version.cuda,    "gpu": (        torch.cuda.get_device_name(0)        if torch.cuda.is_available()        else None    )}(backup_dir / "provenance.json").write_text(    json.dumps(provenance, indent=2)
+
+Особливо важливо зберігати git_revision, оскільки ми перевикористовуємо функції зі спільного репозиторію. Якщо колега пізніше змінить preprocessing або evaluation, ми знатимемо, яка саме версія коду використовувалася для конкретного експерименту.
+Це не гарантує абсолютно ідентичних результатів повторного навчання, але суттєво покращує reproducibility.
+
+
+
+
+
+так, тепер давай імплементуємо обмеження розміру трейна. в конфізі у нас є train_limit_per_source, хочу щоб ми рандомно семплили відповідну кількість текстів окремо для укр і рос, використовуючи seed з конфіга. якщо там None, то просто використовуємо всі дані. валідейшн і холдаут не чіпаємо. після цього вже можемо створювати datasets через нашу існуючу функцію create_datasets  Можеш це зробити це безпосередньо після завантаження splits, перед створенням datasets.
+train_limits = config["train_limit_per_source"]if train_limits is not None:    for source in config["sources"]:        split_key = f"{source}_train"        n_samples = min(            train_limits[source],            len(splits[split_key])        )        splits[split_key] = (            splits[split_key]            .sample(n=n_samples, random_state=config["seed"])            .sort_index()        )datasets = create_datasets(splits, config["sources"])display(datasets)
+
+Я також пропоную додати дві невеликі деталі:
+* min() — щоб не отримати помилку, якщо запитана кількість текстів перевищує доступну.  
+* sort_index() — щоб після випадкового sampling зберегти початковий відносний порядок відібраних рядків.  
+За однакового seed та незмінних вхідних даних ми отримуватимемо однаковий training subset. Validation та holdout залишаються незмінними, оскільки ми модифікуємо лише splits із суфіксом _train.
+
+
+
+
+
+слухай, у мене проблема з токенізацією mdeberta. через strict alignment ми втрачаємо більше 20% трейна, але я перевірила і майже всі ці випадки виникають просто через те, що offset токена захоплює ще й пробіл перед локацією. як ми можемо це пофіксити, але щоб справді некоректні анотації все ще відкидалися?
+
+Я б не радила просто встановлювати strict=False, оскільки тоді ми можемо пропустити справді некоректно вирівняні анотації.
+Натомість пропоную створити wrapper навколо нашої існуючої tokenize_batch, який виконуватиме власну перевірку alignment:
+* Спочатку токенізуємо текст із strict=False.  
+* Для кожної анотованої локації знаходимо всі токени, які з нею перетинаються.  
+* Порівнюємо оригінальну локацію з текстом, який покривають ці токени, ігноруючи whitespace на краях.  
+* Якщо тексти збігаються, залишаємо приклад. Якщо ні — позначаємо його як invalid.  
+original_tokenize_batch = dataset_module.tokenize_batchdef tokenize_batch_whitespace_aware(    batch, tokenizer, label_to_id, max_length, strict=True):    encoding = original_tokenize_batch(        batch=batch,        tokenizer=tokenizer,        label_to_id=label_to_id,        max_length=max_length,        strict=False    )    if not strict:        return encoding    for i, (text, markers, offsets) in enumerate(zip(        batch["text"],        batch["loc_markers"],        encoding["offset_mapping"]    )):        if not encoding["valid"][i]:            continue        spans = parse_spans(markers)        valid = has_pair_shape(spans)        if valid:            for start, end in spans:                if not 0 <= start < end <= len(text):                    valid = False                    break                overlapping_tokens = [                    (a, b) for a, b in offsets
+
+Щоб не змінювати файли у спільному репозиторії, можемо використати monkey patching — замінити функцію безпосередньо в поточному Python runtime:
+dataset_module.tokenize_batch = tokenize_batch_whitespace_awareprint("Whitespace-aware alignment enabled.")
+
+Таким чином:
+Gold annotation	Token coverage	Valid
+"Київ"	" Київ"	True
+"Київ"	"Київ "	True
+"Київ"	"Київська"	False
+"Хрещатик"	"Хрещати"	False
+Ми послаблюємо strict alignment виключно щодо whitespace на краях локації, а всі інші розбіжності залишаються неприпустимими.
+Я б також додала версію цього preprocessing до конфігурації:
+config["tokenization_version"] = "v2_whitespace_aware"
+
+Це дозволить нам надалі розрізняти експерименти з оригінальним та модифікованим alignment.
+Перед повною токенізацією рекомендую перевірити нову функцію на невеликому subset і порівняти кількість invalid samples. Також monkey patch краще виконувати один раз після імпорту модуля, щоб при повторному запуску cell випадково не зберегти wrapper замість оригінальної функції.
+
+
+
+
+
+слухай, хочу щоб ми зберігали токенізовані датасети на гугл драйві щоб не треба було кожного разу токенізувати все з нуля коли я змінюю якісь параметри навчання. але як зробити так щоб якщо я наприклад зміню кількість текстів в трейні чи щось в препроцесингу, воно не завантажувало старі токенізовані дані? у нас вже є функція load_or_tokenize_datasets яка приймає cache path  Я б зробила окремий cache для кожної унікальної комбінації датасету, токенізатора та параметрів токенізації.
+Самої назви моделі в cache path недостатньо, оскільки ти можеш використовувати той самий токенізатор, але інший training subset.
+Hugging Face datasets мають атрибут _fingerprint, який відображає стан датасету та застосовані до нього трансформації. Можемо використати його разом із конфігурацією токенізатора для генерації cache key.
+import hashlibimport jsoncache_root = checkpoint_backup_root.parent / "tokenized_cache"cache_root.mkdir(parents=True, exist_ok=True)cache_metadata = {    "datasets": {        name: ds._fingerprint        for name, ds in datasets.items()    },    "tokenizer": tokenizer.backend_tokenizer.to_str(),    "max_length": config["max_length"],    "label_to_id": config["label_to_id"],    "tokenization_version": config["tokenization_version"]}cache_key = hashlib.sha256(    json.dumps(cache_metadata, sort_keys=True).encode()).hexdigest()[:16]model_short_name = config["model_name"].split("/")[-1]cache_path = cache_root / f"{model_short_name}_{cache_key}"tokenized_datasets = load_or_tokenize_datasets(    datasets,    tokenizer,    config["label_to_id"],    config["max_length"],    cache_path)
+
+Таким чином, якщо ти зміниш learning rate, dropout або кількість епох, cache key залишиться тим самим. Але якщо зміниться датасет, токенізатор або максимальна довжина тексту, буде створено новий cache.
+Я б також зробила назву папки трохи інформативнішою, щоб на Drive можна було зрозуміти, які саме дані там лежать, не відкриваючи кожну папку:
+sources = "_".join(config["sources"])annotation = "reannotated" if config["reannotated"] else "original"cache_name = (    f"{model_short_name}_{sources}_{annotation}_"    f"{config['manifest_name']}_{config['max_length']}_"    f"{config['tokenization_version']}")cache_path = cache_root / f"{cache_name}_{cache_key}"
+
+Важливий момент: якщо ти змінюєш власну реалізацію tokenization або alignment, не забувай оновлювати tokenization_version, оскільки сам fingerprint вхідного датасету не обов'язково відображатиме такі зміни.
+    
+а ще допоможи мені розбити валідейшн на два сабсети. хочу 10к використовувати для евалуейшена після кожної епохи, а окремі 5к для подальшого калібрешена. розміри і seed в нас вже є в конфізі. головне щоб вони не перетинались і щоб повний валідейшн теж залишався доступним 
+Найпростіше буде один раз випадково перемішати всі індекси validation dataset, після чого взяти два непересічні slices.
+val_ds = tokenized_datasets["val"]eval_size = config["eval_subset_size"]calibration_size = config["calibration_size"]assert eval_size + calibration_size <= len(val_ds)rng = np.random.default_rng(config["seed"])shuffled_indices = rng.permutation(len(val_ds))eval_indices = sorted(    shuffled_indices[:eval_size].tolist())calibration_indices = sorted(    shuffled_indices[        eval_size:eval_size + calibration_size    ].tolist())training_eval_ds = val_ds.select(eval_indices)calibration_ds = val_ds.select(calibration_indices)assert not set(eval_indices).intersection(calibration_indices)print("Training validation:", len(training_eval_ds))print("Calibration:", len(calibration_ds))print("Full validation:", len(val_ds))
+
+Чому краще зробити одну permutation, а не два незалежні random samples? Тому що так ми гарантовано отримуємо дві вибірки, які не перетинаються.
+Для Trainer передаватимеш:
+eval_dataset=training_eval_ds
+
+Для подальшого calibration використовуватимеш calibration_ds, а повний validation залишиться доступним через val_ds.
+Я також додала сортування індексів, щоб зберігати початковий відносний порядок текстів після sampling, та два assertions для перевірки коректності розбиття.
+Зверни увагу, що це звичайний random sampling, а не stratified sampling. Тобто пропорції українських та російських текстів можуть трохи відрізнятися між вибірками.
+
+
+
+
+
+так, давай тепер імплементуємо саму модель. хочу зробити окремий клас для mdeberta, успадкувавши наш існуючий TransformerNER, щоб можна було перевикористати методи для freezing і тд. хочу мати можливість через конфіг перемикатися між last hidden state і weighted layer pooling, а також між звичайною cross entropy, weighted cross entropy і focal loss для подальших експериментів. врахуй що в нас паддінг лейблів це -100. поки що для classification head зробим просто dropout і linear layer
+
+Пропоную залишити в базовому класі спільні методи для роботи з encoder, а в новому класі перевизначити __init__ та forward.
+У __init__ будемо створювати потрібні компоненти залежно від конфігурації, а у forward — отримувати token representations, обчислювати logits та відповідний loss.
+Припускаю, що WeightedLayerPooling у вас уже реалізований у спільному репозиторії.
+import torchimport torch.nn as nnimport torch.nn.functional as Ffrom transformers import AutoModelfrom transformers.modeling_outputs import TokenClassifierOutputclass MDebertaNER(TransformerNER):    def __init__(self, cfg):        nn.Module.__init__(self)        self.encoder = AutoModel.from_pretrained(cfg["model_name"])        self.pooling = None        if cfg["architecture"] == "weighted_layer_pooling":            self.pooling = WeightedLayerPooling(cfg["pooling_layers"])        self.dropout = nn.Dropout(cfg["dropout"])        self.classifier = nn.Linear(            self.encoder.config.hidden_size,            len(cfg["label_to_id"])        )        self.loss_type = cfg["loss"]        self.gamma = cfg.get("focal_gamma", 2.0)        weights = None        if self.loss_type == "weighted_ce":            if cfg["class_weights"] is None:                raise ValueError("Class weights must be specified.")            weights = torch.tensor(                cfg["class_weights"],                dtype=torch.float32
+
+Декілька важливих деталей:
+* output_hidden_states вмикаємо лише для weighted layer pooling, оскільки для звичайного last hidden state нам не потрібні outputs усіх шарів.  
+* Для focal loss вручну виключаємо токени з label -100, а для cross entropy використовуємо ignore_index.  
+* Якщо всі labels у batch дорівнюють -100, повертаємо нульовий loss, щоб уникнути NaN через усереднення порожньої множини.  
+* Повертаємо TokenClassifierOutput, щоб модель була сумісною з Hugging Face Trainer.  
+Для перемикання між експериментами тепер достатньо буде змінювати відповідні параметри в конфігурації.
+# Baselineconfig["architecture"] = "last_hidden_state"config["loss"] = "cross_entropy"# Alternative experimentconfig["architecture"] = "weighted_layer_pooling"config["loss"] = "focal"
+
+Це альтернативні конфігурації, а не послідовні кроки одного експерименту.
+Я б також одразу після визначення класу додала ініціалізацію моделі та freezing encoder:
+model = MDebertaNER(config).float().to(device)model.freeze_encoder(config["trainable_encoder_layers"])
+
+Тут припускаю, що успадкований freeze_encoder() сумісний зі структурою mDeBERTa та працює через self.encoder.
+Також для перевірки freezing можна вивести кількість trainable parameters:
+total_params = sum(p.numel() for p in model.parameters())trainable_params = sum(    p.numel() for p in model.parameters()    if p.requires_grad)print(f"Total parameters: {total_params:,}")print(f"Trainable parameters: {trainable_params:,}")print(f"Trainable share: {trainable_params / total_params:.2%}")
+
+Це допоможе одразу перевірити, що ми випадково не залишили весь encoder trainable.
+
+
+
+
+
+так, тепер давай налаштуємо trainer. в нас в training arguments є group_by_length для трейна, але мені треба щоб під час евалуейшена порядок текстів точно не змінювався, бо наша compute_metrics використовує оригінальні offsets з датасету. як це краще забезпечити? ще хочу використати наш build_optimizer з репо для різних learning rates і мати можливість потім спробувати adafactor замість adamw
+
+Для training можемо залишити length grouping, а для evaluation явно визначити SequentialSampler.
+Найпростіше це зробити, успадкувавши Hugging Face Trainer та перевизначивши метод _get_eval_sampler.
+from torch.utils.data import SequentialSamplerfrom transformers import Trainer, EarlyStoppingCallbackclass SequentialEvalTrainer(Trainer):    def _get_eval_sampler(self, eval_dataset, *args, **kwargs):        return SequentialSampler(eval_dataset)
+
+Тепер можемо використовувати цей клас замість звичайного Trainer:
+compute_metrics = build_compute_metrics(    training_eval_ds,    config["label_to_id"])trainer = SequentialEvalTrainer(    model=model,    args=training_args,    train_dataset=tokenized_datasets["train"],    eval_dataset=training_eval_ds,    data_collator=data_collator,    processing_class=tokenizer,    compute_metrics=compute_metrics,    callbacks=[        EarlyStoppingCallback(            early_stopping_patience=config["early_stopping_patience"]        )    ])
+
+Щодо optimizer: якщо ваша build_optimizer вже створює parameter groups із відповідними learning rates та weight decay, можемо перевикористати ці групи для Adafactor.
+from transformers import Adafactoroptimizer = build_optimizer(trainer, config)if config["optimizer"] == "adafactor":    param_groups = [        {            "params": group["params"],            "lr": group["lr"],            "weight_decay": group["weight_decay"]        }        for group in optimizer.param_groups    ]    optimizer = Adafactor(        param_groups,        lr=config["encoder_lr"],        relative_step=False,        scale_parameter=False,        warmup_init=False    )trainer.optimizer = optimizer
+
+relative_step=False та scale_parameter=False потрібні, щоб Adafactor використовував задані нами learning rates, а не автоматично визначав їх.
+Я б також додала дві невеликі перевірки перед навчанням.
+Перша — перевірити parameter groups:
+for i, group in enumerate(optimizer.param_groups):    print(        f"Group {i}:",        "LR:", group["lr"],        "WD:", group["weight_decay"],        "Parameters:", sum(p.numel() for p in group["params"])    )
+
+Друга — перевірити, що evaluation dataloader справді повертає тексти в очікуваному порядку:
+batch = next(iter(trainer.get_eval_dataloader()))for i in range(len(batch["input_ids"])):    actual_ids = batch["input_ids"][i][        batch["attention_mask"][i].bool()    ].tolist()    expected_ids = training_eval_ds[i]["input_ids"]    assert actual_ids == expected_ids, f"Order mismatch at sample {i}"del batchprint("Evaluation order check passed.")
+
+За допомогою attention mask ми виключаємо padding, щоб порівнювати лише оригінальні token IDs.
+Ця перевірка стосується першого batch, але разом із SequentialSampler вона допоможе виявити очевидні проблеми з порядком прикладів у нашому single-GPU setup.
+
+
+
+
+а ще треьа моніторити gradient flow під час навчання, особливо зважаючи на те що ми заморожуємо частину енкодера. хочу бачити gradient norm окремо для кожного шару енкодера і classification head, плюс learning rates для різних parameter groups. можна зробити якийсь кастомний callback який буде логувати це у wandb кожні 100 степів і зберігати результати локально в csv?
+
+Так, для цього добре підходить кастомний TrainerCallback.
+Я б використала метод on_pre_optimizer_step, оскільки на цьому етапі gradients уже обчислені та ще доступні перед оновленням параметрів.
+Для кожного шару будемо обчислювати загальну L2 norm його gradients:
+\[ \|g_{\text{layer}}\|_2 = \sqrt{\sum_{p\in\text{layer}}\|g_p\|_2^2} \]
+Тобто не просто середнє gradient norms окремих параметрів, а norm усього gradient vector відповідного шару.
+from collections import defaultdictfrom transformers import TrainerCallbackclass GradientFlowCallback(TrainerCallback):    def __init__(self, log_every=100):        self.log_every = log_every        self.history = []    def on_pre_optimizer_step(        self, args, state, control,        model=None, optimizer=None, **kwargs    ):        step = state.global_step + 1        if step != 1 and step % self.log_every != 0:            return        layer_gradients = defaultdict(list)        for name, param in model.named_parameters():            if param.grad is None:                continue            # Group parameters by encoder layer or model component            if name.startswith("encoder.encoder.layer."):                group_name = ".".join(name.split(".")[:4])            else:                group_name = name.split(".")[0]            grad_norm_sq = (                param.grad.detach().float().norm().square()            )            layer_gradients[group_name].append(grad_norm_sq)
+
+Додаємо callback до нашого trainer:
+gradient_callback = GradientFlowCallback(    log_every=config["gradient_log_steps"])trainer.add_callback(gradient_callback)
+
+Зверни увагу, що заморожені parameters не матимуть gradients, тому вони не з'являтимуться в логах. Також у стандартному Trainer на цьому етапі gradient clipping уже виконано, тому ми спостерігатимемо gradient norms після clipping.
+Оскільки ми ще плануємо експериментувати з weighted layer pooling, я б додатково запропонувала логувати ваги pooling layers. Так ми зможемо побачити, representations яких шарів модель вважає найбільш корисними.
+Для цього перед self.history.append(metrics) можна додати:
+if getattr(model, "pooling", None) is not None:    pooling_weights = (        model.pooling.weights        .softmax(dim=0)        .detach()        .cpu()        .tolist()    )    for i, weight in enumerate(pooling_weights):        metrics[f"pooling/layer_{i}"] = weight
+
+Тут припускаю, що твоя реалізація WeightedLayerPooling зберігає trainable weights в атрибуті weights і застосовує до них softmax.
+Цей callback працюватиме для обох наших архітектур: у baseline логуватимуться лише gradients та learning rates, а в weighted layer pooling experiment — ще й нормалізовані pooling weights.
+
+
+
+
+так, тепер давай налаштуємо wandb. у нас в репо вже є функція start_run, хочу її перевикористати. треба щоб для кожного нового експерименту створювався окремий run з нашим run_id як назвою, щоб туди передавались конфіг і provenance. а ще підкажи як краще організувати логування метрик, бо частину метрик ми будемо логувати після кожної епохи, а градієнти і learning rates треба частіше, може кожні 100 степів. хочу щоб у wandb були нормальні інтерактивні графіки
+
+Якщо у вас уже є start_run, яка обгортає wandb.init() та зберігає необхідні metadata, немає сенсу дублювати цю логіку.
+Припускаючи, що вона приймає відповідні параметри, ініціалізацію можна зробити так:
+import osimport wandb# Clear settings that may belong to a previous runos.environ.pop("WANDB_RUN_ID", None)os.environ.pop("WANDB_RESUME", None)run = start_run(    model=config["model"],    config=config,    name=run_id,    validation_version=config["validation_version"],    metric_version=config["metric_version"],    postprocessing_version=config["postprocessing_version"],    entity=config["wandb_entity"],    project=config["wandb_project"],    repo_dir=repo_dir,    split_manifest_path=manifest_path,    provenance=provenance)(backup_dir / "wandb_id.txt").write_text(run.id)
+
+Я додала очищення WANDB_RUN_ID та WANDB_RESUME, щоб уникнути випадкового відновлення попереднього експерименту через environment variables. За умови, що сама start_run не встановлює resume явно, кожна така ініціалізація створюватиме новий run.
+Організація метрик
+Оскільки ми логуватимемо різні метрики з різною частотою, я б розділила їх на namespaces і визначила окремі осі X через define_metric().
+# Epoch-based metricsrun.define_metric("epoch_metrics/epoch")run.define_metric(    "epoch_metrics/*",    step_metric="epoch_metrics/epoch")# Optimizer-step-based metricsrun.define_metric("train/global_step")for namespace in ("grad", "lr", "pooling"):    run.define_metric(        f"{namespace}/*",        step_metric="train/global_step"    )
+
+Тоді структура метрик виглядатиме приблизно так:
+Namespace	Metrics	X-axis
+epoch_metrics/	Loss, Precision, Recall, F1, TP, FP, FN	Epoch
+grad/	Gradient norms per layer	Optimizer step
+lr/	Learning rates per parameter group	Optimizer step
+pooling/	Weighted layer pooling weights	Optimizer step
+Як логувати метрики надалі
+Наприклад, після кожної епохи можна викликати:
+wandb.log({    "epoch_metrics/epoch": epoch,    "epoch_metrics/train_loss": train_loss,    "epoch_metrics/eval_loss": eval_loss,    "epoch_metrics/uk_f1": uk_f1,    "epoch_metrics/ru_f1": ru_f1,    "epoch_metrics/combined_f1": combined_f1})
+
+Назви змінних тут умовні — потрібно буде підставити значення, які повертає твоя evaluation function або Trainer.
+Для gradient callback, який ми написали раніше, підійде:
+wandb.log({    "train/global_step": step,    **{        key: value        for key, value in metrics.items()        if key != "step"    }})
+
+Завдяки define_metric() W&B автоматично використовуватиме відповідну вісь X для кожної групи метрик.
+Я б також рекомендувала логувати саме числові значення, а не лише готові matplotlib plots через wandb.Image(). Тоді безпосередньо у W&B можна буде масштабувати графіки, порівнювати різні runs, застосовувати smoothing та вибирати потрібні метрики.
+А фінальні результати, які не змінюються протягом навчання, краще записувати в run.summary:
+run.summary["final/validation_f1"] = validation_f1run.summary["final/best_epoch"] = best_epochrun.summary["final/selected_checkpoint"] = selected_checkpoint
+
+Так їх буде зручно порівнювати між експериментами в загальній таблиці runs.
+
+
+
+
+так, перед тим як запускати навчання, хочу ще зробити так щоб ми зберігали performance metrics кожного експерименту. цікавить скільки часу навчалась модель, throughput і скільки максимум gpu memory вона використовувала. хочу зберігати це і в json на драйві, і в wandb, щоб потім було зручно порівнювати різні експериментии
+
+Hugging Face Trainer уже повертає більшість потрібних performance metrics після завершення навчання через train_result.metrics. Тому окремо вимірювати час або обчислювати throughput не потрібно.
+Єдине, що потрібно додатково виміряти, — пікове використання GPU memory. Для цього можемо використати torch.cuda.max_memory_allocated().
+if torch.cuda.is_available():    torch.cuda.reset_peak_memory_stats()train_result = trainer.train()performance = dict(train_result.metrics)if torch.cuda.is_available():    performance["peak_gpu_allocated_gib"] = (        torch.cuda.max_memory_allocated() / 1024**3    )# Save performance metrics to Google Drive(backup_dir / "training_performance.json").write_text(    json.dumps(performance, indent=2))# Save performance metrics to W&Bfor metric, value in performance.items():    run.summary[f"performance/{metric}"] = value
+
+У результаті зберігатимуться такі метрики:
+Metric	Description
+train_runtime	Загальний час виконання навчання в секундах
+train_samples_per_second	Кількість training samples за секунду
+train_steps_per_second	Кількість optimizer steps за секунду
+train_loss	Середній training loss
+peak_gpu_allocated_gib	Піковий обсяг GPU memory, виділеної PyTorch для tensors, у GiB
+Важливо викликати reset_peak_memory_stats() саме перед trainer.train(), щоб попередні операції, наприклад smoke tests, не впливали на вимірювання пікового використання пам'яті.
+Для цих метрик я використовую run.summary, а не wandb.log(), оскільки вони описують продуктивність усього експерименту, а не її зміну протягом навчання. Так їх буде зручно порівнювати між runs у W&B.
+    хочу ще після навчання побудуємо графіки loss, f1 і gradient flow відносно optimizer steps. хочу щоб вони відображались в ноутбуці, але щоб ми також зберігали їх на драйві і логували у wandb. і саму історію навчання теж давай збережемо в csv, щоб потім можна було побудувати інші графіки без перетреновування моделі
+
+Для цього можемо використати trainer.state.log_history, де Hugging Face Trainer зберігає історію залогованих метрик, а для gradient flow — history нашого кастомного callback.
+Спочатку збережемо історію навчання:
+history = pd.DataFrame(trainer.state.log_history)history.to_csv(    backup_dir / "training_history.csv",    index=False)
+
+Далі побудуємо окремі графіки для loss та F1:
+metric_groups = {    "loss": ["loss", "eval_loss"],    "f1": ["eval_f1", "eval_uk_f1", "eval_ru_f1", "labeling_f1"]}for name, metrics in metric_groups.items():    fig, ax = plt.subplots(figsize=(10, 4))    for metric in metrics:        if metric not in history.columns:            continue        data = history.dropna(subset=[metric])        ax.plot(            data["step"],            data[metric],            label=metric        )    ax.set_xlabel("Optimizer step")    ax.set_ylabel(name.upper())    ax.legend()    fig.tight_layout()    fig.savefig(backup_dir / f"{name}.png", dpi=150)    if wandb.run is not None:        wandb.log({f"curves/{name}": wandb.Image(fig)})    plt.show()    plt.close(fig)
+
+Назви F1 metrics за потреби адаптуй до тих, які повертає твоя compute_metrics.
+Тут важливо використовувати dropna() окремо для кожної метрики, оскільки training loss логується частіше, ніж evaluation metrics. Відповідно, у log_history вони будуть записані в різних рядках.
+Щодо gradient flow, можемо перевикористати дані, які вже зібрав наш GradientFlowCallback:
+gradients = pd.DataFrame(gradient_callback.history)if not gradients.empty:    fig, ax = plt.subplots(figsize=(12, 5))    gradients.set_index("step").filter(like="grad/").plot(        ax=ax,        logy=True    )    ax.set_xlabel("Optimizer step")    ax.set_ylabel("Gradient L2 norm (after clipping)")    fig.tight_layout()    fig.savefig(        backup_dir / "gradient_flow.png",        dpi=150    )    if wandb.run is not None:        wandb.log({            "curves/gradient_flow": wandb.Image(fig)        })    plt.show()    plt.close(fig)
+
+Для gradient norms я б рекомендувала логарифмічну шкалу по осі Y, оскільки величини градієнтів різних шарів можуть відрізнятися на декілька порядків. Так буде простіше помітити шари з дуже малими градієнтами. Нульові значення на такій шкалі не відображатимуться.
+При цьому інтерактивні графіки у W&B, які ми налаштували раніше через define_metric(), залишаються доступними. Ці статичні графіки потрібні передусім для ноутбука, звіту та збереження результатів на Drive.
+
+
+
+
+
+а ще хочу після навчання мати одну табличку де кожний рядок це окрема епоха, а колонки це train і validation loss і всі метрики з валідейшена і labeling sample. можна це якось витягнути з trainer.state.log_history? хочу також зберегти цю табличку в csv і залогувати всі ці метрики в wandb відносно епохи, а не степів, як ми обговорювали раніше.
+
+Так, можемо сформувати окремий DataFrame на основі trainer.state.log_history.
+Єдине, що потрібно врахувати, — Trainer зберігає training loss, evaluation metrics та результати кастомних callbacks в окремих записах. Тому їх потрібно об'єднати.
+Якщо твій labeling callback також записує метрики в log_history із префіксом labeling_, можемо зіставити їх із validation metrics за optimizer step.
+epoch_records = []labeling_metrics = {}last_train_loss = None# Collect labeling metrics by optimizer stepfor entry in trainer.state.log_history:    if "step" not in entry:        continue    metrics = {        key: value        for key, value in entry.items()        if key.startswith("labeling_")        and isinstance(value, (int, float))    }    if metrics:        labeling_metrics.setdefault(entry["step"], {}).update(metrics)# Collect epoch-level metricsfor entry in trainer.state.log_history:    if "loss" in entry:        last_train_loss = entry["loss"]    if "eval_loss" not in entry:        continue    row = {        "epoch": entry["epoch"],        "step": entry["step"],        "training_loss": last_train_loss    }    # Extract validation metrics    for key, value in entry.items():
+
+Я спеціально не прописую назви всіх evaluation metrics вручну. Натомість автоматично збираю всі числові метрики з префіксом eval_. Таким чином, якщо ти пізніше додаси Precision, Recall, TP, FP або FN до compute_metrics, вони автоматично з'являться в таблиці.
+Для W&B можемо використати namespace epoch_metrics/, який ми вже визначили раніше:
+if wandb.run is not None:    for row in epoch_records:        run.log({            f"epoch_metrics/{key}": value            for key, value in row.items()            if key != "step" and value is not None        })
+
+Оскільки раніше ми налаштували:
+run.define_metric("epoch_metrics/epoch")run.define_metric(    "epoch_metrics/*",    step_metric="epoch_metrics/epoch")
+
+усі ці метрики матимуть epoch як вісь X у W&B.
+Є лише два нюанси:
+* Припускаємо, що evaluation виконується один раз після кожної епохи. Інакше таблиця міститиме один рядок на evaluation, а не на епоху.  
+* training_loss тут — останній залогований training loss перед evaluation, а не середній loss за всю епоху. Якщо тобі потрібне саме середнє за епоху, його краще обчислювати окремо.  
+
+
+
+так, після навчання хочу ще окремо заевалуейтити обраний чекпоінт на повному валідейшені, а не тільки на тих 10к текстів що ми використовували під час навчання. як правильно це зробити через наш trainer, враховуючи що compute_metrics зараз прив'язана до сабсету? і давай після цього збережемо фінальні метрики, інфу про обраний чекпоінт, конфіг і історію навчання в json на драйві  Можемо перевикористати вже створений Trainer, не ініціалізуючи його заново. Але перед фінальною evaluation потрібно зробити дві речі:
+* Оновити compute_metrics, щоб вона використовувала offsets та annotations повного validation dataset.  
+* Прибрати callbacks, які потрібні лише під час навчання, щоб вони не запускали додаткову evaluation на labeling sample або early stopping.  
+trainer.remove_callback(EarlyStoppingCallback)trainer.remove_callback(LabelingSampleCallback)full_val_ds = tokenized_datasets["val"]trainer.compute_metrics = build_compute_metrics(    full_val_ds,    config["label_to_id"])validation_metrics = trainer.evaluate(    eval_dataset=full_val_ds,    metric_key_prefix="validation")display(validation_metrics)
+
+Через metric_key_prefix="validation" фінальні метрики матимуть назви на кшталт validation_loss, validation_uk_f1, validation_ru_f1 тощо. Так ми зможемо відрізнити їх від eval_* метрик, отриманих на subset під час навчання.
+Припускаю, що перед цим ти вже завантажила ваги обраного checkpoint у модель, оскільки trainer.evaluate()використовує поточні ваги trainer.model.
+Далі сформуємо словник із фінальними результатами:
+results = {    "automatic_best_checkpoint": trainer.state.best_model_checkpoint,    "best_uk_f1": trainer.state.best_metric,    "selected_checkpoint": selected_checkpoint,    "validation": validation_metrics}
+
+Я б зберігала автоматично обраний Trainer checkpoint та фактично використаний checkpoint окремо, оскільки надалі ти можеш захотіти вручну обрати іншу епоху для evaluation та inference.
+Щоб не дублювати код для збереження кожного JSON, можемо зробити один цикл:
+artifacts = {    "config": config,    "provenance": provenance,    "metrics": results,    "training_history": trainer.state.log_history}for name, content in artifacts.items():    path = backup_dir / f"{name}.json"    with open(path, "w", encoding="utf-8") as f:        json.dump(            content,            f,            indent=4,            ensure_ascii=False,            default=str        )
+
+У результаті для кожного експерименту матимемо чотири файли:
+File	Content
+config.json	Архітектура та hyperparameters
+provenance.json	Інформація про середовище та версії коду
+metrics.json	Фінальні метрики та інформація про checkpoints
+training_history.json	Повна історія залогованих Trainer метрик, включно з фінальною evaluation
+default=str допоможе уникнути помилок серіалізації, якщо у словниках є, наприклад, об'єкти Path.
+Зверни також увагу, що trainer.state.best_metric — це метрика, за якою Trainer обрав найкращий checkpoint під час навчання на validation subset, а не F1 на повному validation dataset. Тому зберігаємо їх окремо.
+
+
+
+
+
+так, мені треба не просто отримати фінальні predictions для сабмішена, а ще й зберегти сирі logits і відповідні character offsets для кожного тексту, бо ми потім будемо робити калібрешен і енсембл з моделлю колеги. хочу одну універсальну функцію, яку можна буде застосовувати до різних датасетів, щоб не дублювати код. і окрему функцію для генерації kaggle submission, де можна буде змінювати версію постпроцесингу 
+Я б розділила цю логіку на три функції:
+* collect_predictions() — inference та збір усіх необхідних outputs.  
+* save_predictions() — збереження predictions для подальших експериментів.  
+* make_submission() — генерація фінального CSV для Kaggle.  
+Таким чином, для зміни decoding або post-processing нам не потрібно буде повторно запускати модель.
+1. Collect predictions
+Припускаю, що у вас у репозиторії вже є функції model_features, decode_batch та decode_spans, які можемо перевикористати.
+id_to_label = {    value: key    for key, value in config["label_to_id"].items()}def collect_predictions(dataset):    results = {        "text_ids": [],        "logits": [],        "offsets": [],        "spans": []    }    batch_size = config["eval_batch_size"]    trainer.model.eval()    with torch.inference_mode():        for start in range(0, len(dataset), batch_size):            end = min(start + batch_size, len(dataset))            rows = dataset.select(range(start, end)).to_list()            batch = data_collator([                model_features(row) for row in rows            ]).to(device)            logits = trainer.model(**batch).logits.float().cpu()            predictions, token_indices = decode_batch(                logits,                rows,                config["label_to_id"]            )            for i, (row, tags, indices) in enumerate(                zip(rows, predictions, token_indices)
+
+Тут ми зберігаємо чотири компоненти для кожного тексту:
+Component	Purpose
+text_ids	Ідентифікація текстів та зіставлення predictions різних моделей
+logits	Подальший decoding, confidence calculation та ensemble
+offsets	Прив'язка токенів до символів оригінального тексту
+spans	Уже декодовані межі передбачених локацій
+Важливо зберігати logits та offsets для одних і тих самих token indices, виключаючи padding і special tokens. Тут я припускаю, що саме такі індекси повертає ваша decode_batch.
+Оскільки mDeBERTa та XLM-R використовують різні токенізатори, character offsets будуть особливо важливими для ансамблю: напряму усереднювати token-level logits цих моделей не можна.
+2. Save predictions
+Для збереження я б використала torch.save(), оскільки logits мають різну довжину для різних текстів і представлені tensors.
+def save_predictions(name, predictions):    path = backup_dir / (        f"{selected_checkpoint}_{name}_predictions.pt"    )    torch.save(predictions, path)    return path
+
+Я також включила назву checkpoint у filename, щоб можна було зберігати predictions різних епох в одній папці.
+3. Generate Kaggle submission
+Припускаю, що postprocess() та словник VARIANTS у вас також уже імплементовані.
+def make_submission(    predictions,    suffix,    variant="v5",    locations=None):    expected_ids = test_df["text_id"].astype(str).tolist()    assert predictions["text_ids"] == expected_ids, (        "Prediction order does not match the test dataset."    )    if locations is None:        locations = [            postprocess(text, spans, **VARIANTS[variant])            for text, spans in zip(                test_df["text"],                predictions["spans"]            )        ]    assert len(locations) == len(test_df)    submission = test_df[["text_id"]].copy()    submission["locations"] = [str(loc) for loc in locations]    path = backup_dir / (        f"submission_{selected_checkpoint}_{suffix}.csv"    )    submission.to_csv(path, index=False)    print(path, submission.shape)    return path
+
+Я б додала опціональний параметр locations, щоб надалі можна було передавати вже оброблені predictions після threshold filtering або calibration. У такому випадку функція просто сформує submission, не застосовуючи post-processing повторно.
+4. Run inference on the test dataset
+Тепер можемо використати ці функції для Kaggle test dataset:
+test_encodings = tokenizer(    test_df["text"].tolist(),    truncation=True,    max_length=config["max_length"],    return_offsets_mapping=True)test_dataset = Dataset.from_dict({    **dict(test_encodings),    "text": test_df["text"].tolist(),    "text_id": test_df["text_id"].tolist()})test_predictions = collect_predictions(test_dataset)save_predictions("test", test_predictions)submission_path = make_submission(    test_predictions,    suffix="baseline_v5",    variant="v5")
+
+Перед запуском переконайся, що trainer.model містить ваги саме того checkpoint, який ти хочеш використовувати.
+Надалі для calibration dataset можемо просто викликати ту саму функцію:
+calibration_predictions = collect_predictions(calibration_ds)save_predictions("calibration", calibration_predictions)
+
+І аналогічно для інших датасетів.
+Також я б рекомендувала врахувати, що зараз ми використовуємо truncation=True. Якщо в test dataset є тексти довші за 512 токенів, модель не побачить їхню кінцеву частину. Для baseline це можна залишити, а sliding-window inference реалізувати пізніше як окремий експеримент.
+     окей, тепер хочу поекспериментувати з тим як ми обробляємо predictions моделі. у нас вже є argmax і два варіанти viterbi в репо, але хочу ще додати можливість фільтрувати передбачені локації по confidence score. як краще рахувати confidence для цілої локації якщо вона складається з кількох токенів? і ще хочу спробувати мерджити spans які перетинаються або між якими лише пробіли. допоможи імплементувати це використовуючи logits і offsets які ми зберегли раніше
+
+
+Для confidence score я б запропонувала спочатку перетворити logits на probabilities через softmax, а потім для кожного токена обчислити:
+\[ P(\text{LOC})=P(\text{B-LOC})+P(\text{I-LOC}) \]
+Таким чином ми оцінюємо впевненість моделі в тому, що токен належить до локації, незалежно від його позиції всередині entity.
+Для агрегації token-level probabilities пропоную протестувати три варіанти:
+* mean — середнє арифметичне.  
+* min — confidence найменш впевненого токена.  
+* geometric — середнє геометричне, яке сильніше штрафує низькі probabilities.  
+Entity-level confidence
+Припускаю, що можемо перевикористати ваші viterbi_decode та decode_spans.
+def scored_spans(text, logits, offsets, decoder, confidence):    if not offsets:        return []    if decoder == "argmax":        tags = logits.argmax(dim=-1).tolist()    else:        records = None        if decoder == "viterbi_lines":            records = [{"text": text, "offsets": offsets}]        tags = viterbi_decode(            logits.unsqueeze(0),            [len(offsets)],            config["label_to_id"],            records        )[0]    spans = decode_spans(tags, offsets, id_to_label)    probs = logits.softmax(dim=-1)    loc_probs = probs[:, 1:].sum(dim=-1)    scored = []    for start, end in spans:        token_indices = [            i for i, (a, b) in enumerate(offsets)            if a < end and b > start        ]        if not token_indices:            continue        values = loc_probs[token_indices]
+
+Тут probs[:, 1:] працює за умови, що наш label mapping залишається O=0, B-LOC=1, I-LOC=2.
+Тепер замість звичайних spans (start, end) отримуватимемо (start, end, confidence).
+Entity merging
+Для merging я б зробила три режими: без merging, merging spans, які перетинаються або прилягають один до одного, та merging через короткий whitespace gap.
+def merge_spans(text, spans, mode="none"):    if mode == "none":        return spans    merged = []    for start, end in sorted(spans):        if merged:            prev_start, prev_end = merged[-1]            gap = text[prev_end:start]            overlap = start <= prev_end            whitespace_gap = (                mode == "whitespace"                and 0 < len(gap) <= 3                and all(ch in " \t" for ch in gap)            )            if overlap or whitespace_gap:                merged[-1] = (                    prev_start,                    max(prev_end, end)                )                continue        merged.append((start, end))    return merged
+
+Я б обмежила whitespace gap трьома символами та не дозволяла merging через перенесення рядка, щоб зменшити ризик випадкового об'єднання незалежних локацій.
+Також пропоную зробити дві допоміжні функції, які відокремлюватимуть decoding від threshold filtering:
+def prepare_scores(texts, predictions, decoder, confidence):    return [        scored_spans(text, logits, offsets, decoder, confidence)        for text, logits, offsets in zip(            texts,            predictions["logits"],            predictions["offsets"]        )    ]def locations_from_scores(texts, scores, threshold, merge, variant):    results = []    for text, entities in zip(texts, scores):        spans = [            (a, b) for a, b, score in entities            if score >= threshold        ]        spans = merge_spans(text, spans, merge)        results.append(            postprocess(text, spans, **VARIANTS[variant])        )    return results
+
+Це дозволить нам виконати decoding один раз, а потім перебирати різні thresholds та post-processing rules без повторного декодування logits.
+
+
+
+
+
+
+добре, а тепер давай зробимо типу grid search на нашому calibration subset. хочу підібрати найкращу комбінацію декодера, мерджинга, версії постпроцесингу (v3, v4_combined, v5), способу агрегації confidence і threshold. але не хочу перебирати прям всі можливі комбінації бо думаю це буде довго. пріоритезуємо uk f1, але зберігаємо і combined metrics. і щоб потім можна було порівняти з нашим бейзлайном viterbi_lines + v5
+
+Я б запропонувала двоетапний grid search, щоб зменшити кількість комбінацій.
+На першому етапі підбираємо decoder, merging та post-processing без confidence filtering (threshold=0). На другому фіксуємо найкращу комбінацію цих параметрів і підбираємо confidence aggregation та threshold.
+Це не гарантує глобально оптимальної комбінації, але значно зменшує обчислювальні витрати.
+Stage 1 — Decoding and post-processing
+Припускаю, що ми вже підготували texts, gold та sources із calibration dataset, а ваша compute_kaggle_metrics_by_sourceповертає окремі метрики для мов та combined.
+from itertools import productrecords = []for decoder in ("argmax", "viterbi", "viterbi_lines"):    scores = prepare_scores(        texts,        calibration_predictions,        decoder,        confidence="mean"    )    for merge, variant in product(        ("none", "overlap", "whitespace"),        ("v3", "v4_combined", "v5")    ):        predictions = locations_from_scores(            texts, scores, 0.0, merge, variant        )        metrics = compute_kaggle_metrics_by_source(            gold, predictions, sources        )        records.append({            "decoder": decoder,            "merge": merge,            "variant": variant,            "confidence": "mean",            "threshold": 0.0,            "uk_f1": metrics["uk"]["f1"],            **metrics["combined"]        })stage1 = pd.DataFrame(records).sort_values(    "uk_f1", ascending=False
+
+Тут ми перевіримо 27 комбінацій і виберемо найкращу за Ukrainian F1.
+Stage 2 — Confidence and threshold optimization
+Тепер фіксуємо перші три параметри та перебираємо confidence aggregation і threshold.
+thresholds = np.unique(np.r_[    0.0,    np.arange(0.30, 0.96, 0.05),    0.96, 0.97, 0.98, 0.99,    0.995, 0.999])threshold_records = []for confidence in ("mean", "min", "geometric"):    scores = prepare_scores(        texts,        calibration_predictions,        best["decoder"],        confidence    )    for threshold in thresholds:        predictions = locations_from_scores(            texts,            scores,            threshold,            best["merge"],            best["variant"]        )        metrics = compute_kaggle_metrics_by_source(            gold, predictions, sources        )        threshold_records.append({            "decoder": best["decoder"],            "merge": best["merge"],            "variant": best["variant"],            "confidence": confidence,            "threshold": float(threshold),
+
+Я додала більш щільний threshold grid у діапазоні від 0.95 до 0.999, оскільки нейронні мережі можуть бути надмірно впевненими у своїх predictions, і навіть високі thresholds варто перевірити.
+Baseline comparison
+Оскільки baseline configuration уже входить до першого етапу grid search, повторно обчислювати її метрики не потрібно.
+baseline = stage1[    (stage1["decoder"] == "viterbi_lines") &    (stage1["merge"] == "none") &    (stage1["variant"] == "v5") &    (stage1["threshold"] == 0.0)].head(1)display(pd.concat([    baseline.assign(pipeline="baseline"),    tuning.head(1).assign(pipeline="optimized")]))
+
+Я б також побудувала графіки Precision, Recall та F1 залежно від threshold для кожного confidence aggregation method:
+curve = pd.DataFrame(threshold_records)fig, axes = plt.subplots(1, 3, figsize=(15, 4))for ax, metric in zip(axes, ["precision", "recall", "f1"]):    for method, group in curve.groupby("confidence"):        group = group.sort_values("threshold")        ax.plot(            group["threshold"],            group[metric],            label=method        )    ax.set_xlabel("Threshold")    ax.set_ylabel(metric)    ax.legend()fig.tight_layout()plt.show()
+
+Після цього можемо застосувати конфігурацію chosen до збережених test predictions та скористатися нашою make_submission(), передавши вже оброблені locations.
+Я б також окремо порівняла baseline та calibrated pipeline на labeling sample, щоб перевірити, наскільки покращення на calibration subset переноситься на вручну анотовані дані. На цьому етапі не потрібно повторно підбирати параметри — лише оцінити вже зафіксовані конфігурації.
+
+
+
+
+
+
+слухай, а можемо ще спробувати підібрати threshold на нашому manually labeled sample? мені здається шо ці дані можуть бути більш репрезентативними відносно kaggle теста ніж наш звичайний валідейшн. але семпл дуже маленький, тому не хочу заново підбирати всі параметри, лише threshold, а решту залишити такими як ми отримали з попереднього калібрешена. і хочу порівняти як змінюються precision recall і f1 залежно від threshold на обох датасетах
+
+Так, це має сенс як окремий calibration experiment. Особливо якщо вручну анотовані тексти ближчі за розподілом та принципами анотування до Kaggle test dataset.
+Через маленький розмір labeling sample я також рекомендувала б зафіксувати decoder, merging, post-processing та confidence aggregation і оптимізувати лише threshold. Це зменшить ризик overfitting.
+Можемо перевикористати функції prepare_scores() та locations_from_scores(), які ми написали раніше.
+labeling_texts = tokenized_labeling["text"]labeling_gold = [    gold_locations(row) for row in tokenized_labeling]# Keep the validation-selected pipeline fixedlabeling_decoder = chosen["decoder"]labeling_merge = chosen["merge"]labeling_variant = chosen["variant"]labeling_confidence = chosen["confidence"]labeling_scores = prepare_scores(    labeling_texts,    labeling_predictions,    labeling_decoder,    labeling_confidence)thresholds = np.unique(np.round(    np.r_[        0.0,        np.arange(0.3, 0.96, 0.05),        0.96, 0.97, 0.98, 0.99, 0.995, 0.999    ], 3))records = []for threshold in thresholds:    predictions = locations_from_scores(        labeling_texts,        labeling_scores,        float(threshold),        labeling_merge,        labeling_variant    )
+
+Для коректного порівняння двох датасетів потрібно взяти з попереднього grid search лише результати тієї самої конфігурації.
+validation_curve = tuning[    (tuning["decoder"] == labeling_decoder) &    (tuning["merge"] == labeling_merge) &    (tuning["variant"] == labeling_variant) &    (tuning["confidence"] == labeling_confidence)].drop_duplicates("threshold").sort_values("threshold")
+
+Тепер можемо побудувати три графіки:
+fig, axes = plt.subplots(1, 3, figsize=(15, 4))for ax, metric in zip(axes, ["precision", "recall", "f1"]):    ax.plot(        validation_curve["threshold"],        validation_curve[metric],        marker="o",        label="Validation subset"    )    ax.plot(        labeling_tuning["threshold"],        labeling_tuning[metric],        marker="o",        label="Labeling sample"    )    ax.axvline(        chosen["threshold"],        color="gray",        linestyle="--",        label="Validation-selected threshold"    )    ax.set(        xlabel="Threshold",        ylabel=metric.capitalize()    )    ax.legend()    ax.grid(alpha=0.2)fig.tight_layout()fig.savefig(    backup_dir / "labeling_threshold_comparison.png",    dpi=150
+
+Вертикальна лінія допоможе побачити, наскільки threshold, оптимальний для validation subset, підходить для labeling sample.
+Важливо лише пам'ятати, що після такого tuning labeling sample вже не можна вважати незалежною тестовою вибіркою. А припущення про його більшу репрезентативність ще потрібно перевірити.
+
+
+
+
+добре, тепер давай згенеруємо сабмішен з найкращим threshold по f1 на labeling sample. і хочу мати можливість окремо генерувати сабмішени для кількох інших threshold без повторного inference чи декодинга. також давай збережемо обрану конфігурацію і залогуємо в wandb інтерактивні графіки метрик відносно threshold, аналогічно до того шо робили раніше
+
+Спочатку виберемо threshold, який максимізує F1 на labeling sample.
+labeling_best = labeling_tuning.sort_values(    ["f1", "threshold"],    ascending=[False, True]).iloc[0]selected_threshold = float(labeling_best["threshold"])print("Best threshold:", selected_threshold)print("Best F1:", labeling_best["f1"])
+
+Якщо кілька thresholds дають однаковий F1, обираємо менший із них, щоб за інших рівних умов застосовувати менш агресивну фільтрацію.
+Далі один раз декодуємо збережені test logits:
+test_texts = test_df["text"].tolist()test_labeling_scores = prepare_scores(    test_texts,    test_predictions,    labeling_decoder,    labeling_confidence)
+
+Тепер можемо генерувати скільки завгодно submissions із різними thresholds, використовуючи вже обчислені entity scores.
+submission_thresholds = [    selected_threshold,    0.95,    0.97]for threshold in sorted(set(submission_thresholds)):    locations = locations_from_scores(        test_texts,        test_labeling_scores,        threshold,        labeling_merge,        labeling_variant    )    make_submission(        test_predictions,        suffix=f"labeling_threshold_{threshold:g}",        locations=locations    )
+
+Значення 0.95 та 0.97 тут наведені як приклади — ти можеш змінювати їх залежно від результатів threshold sweep.
+Я б також зберегла повну конфігурацію обраного pipeline, щоб надалі можна було відтворити submission:
+labeling_config = {    "decoder": labeling_decoder,    "merge": labeling_merge,    "variant": labeling_variant,    "confidence": labeling_confidence,    "threshold": selected_threshold,    "calibration_dataset": "labeling_sample",    "selection_metric": "f1"}(backup_dir / "labeling_calibration_best.json").write_text(    json.dumps(labeling_config, indent=2))
+
+Щодо W&B, використаємо окремий namespace і визначимо threshold як вісь X:
+if wandb.run is not None:    prefix = "threshold_labeling"    run.define_metric(f"{prefix}/threshold")    run.define_metric(        f"{prefix}/*",        step_metric=f"{prefix}/threshold"    )    for _, row in labeling_tuning.sort_values("threshold").iterrows():        run.log({            f"{prefix}/{key}": float(row[key])            for key in (                "threshold",                "precision",                "recall",                "f1",                "TP",                "FP",                "FN"            )        })    run.summary["calibration/labeling_best_threshold"] = (        selected_threshold    )    run.summary["calibration/labeling_best_f1"] = (        float(labeling_best["f1"])    )
+
+Таким чином, у нас будуть інтерактивні графіки для всіх основних метрик залежно від threshold, а найкращий результат буде доступний у W&B summary для порівняння між експериментами.
+Я б не перебирала занадто багато thresholds безпосередньо через Kaggle submissions, оскільки тоді ми ризикуємо overfit до public leaderboard. Краще обрати декілька кандидатів на основі результатів calibration.
+
+
+
