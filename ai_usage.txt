@@ -1,0 +1,294 @@
+prompt:
+we already have the reannotated ukrainian dataset stored on google drive. it's already split into train, val and holdout according to our manifests from a3.
+
+let's adapt load_data_splits so that we can choose between the original and reannotated datasets through our config. i want to reuse as much code from a3 as possible and keep the same output format.
+
+answer:
+Add two arguments to the existing load_data_splits function:
+reannotated=False,reannotated_dir="/content/drive/MyDrive/UA-Locations-NER-Transformers/data/reannotated"
+
+
+
+After loading the manifest and initializing result, add:
+if reannotated:    if tuple(sources) != ("uk",):        raise ValueError("Reannotated data is available only for Ukrainian")    reannotated_dir = Path(reannotated_dir)    source_manifest = manifest[manifest["source"] == "uk"]    for split in source_manifest["split"].unique():        path = reannotated_dir / f"reannotated_{split}.csv"        if not path.is_file():            raise FileNotFoundError(f"Reannotated dataset not found: {path}")        df = pd.read_csv(path, keep_default_na=False)        df = df.set_index("row_id", verify_integrity=True)        expected_ids = source_manifest.loc[source_manifest["split"] == split, "row_id"]        if set(df.index) != set(expected_ids):            raise ValueError(f"Row IDs do not match manifest: {split}")        result[f"uk_{split}"] = df.loc[expected_ids].copy()    return result
+
+
+
+When reannotated=True, we load the prepared CSV files from Google Drive and verify their consistency with the existing manifest. Otherwise, we use the original data loading logic from A3.
+
+The output format remains unchanged, so no modifications to the subsequent pipeline are needed.
+
+prompt:
+give me a short cell to pull the latest changes from github, reload our src modules 
+
+answer:
+We can use git pull to synchronize the local repository with GitHub and importlib.reload to reload the project modules that have already been imported.
+subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=True)importlib.invalidate_caches()for name in list(sys.modules):    if name.startswith("src."):        importlib.reload(sys.modules[name])git_revision = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()print("Git revision:", git_revision)
+
+
+
+Here's what each part does:
+- git pull --ff-only updates the local repository without creating unnecessary merge commits.
+- invalidate_caches() refreshes Python's import caches.
+- importlib.reload() reloads previously imported modules from src without restarting the runtime.
+- git rev-parse HEAD retrieves the current commit hash, which we can also use for experiment tracking and reproducibility.
+Place this cell after repository initialization and before the project imports. Whenever you update the Python files on GitHub, rerun this cell and the project imports cell.
+
+There is no need to clone the repository again or restart the entire runtime. However, existing model instances and objects created before synchronization may need to be reinitialized.
+
+
+prompt:
+let's move the dataset preparation and tokenization logic to a separate file in src. we already have our splits from a3, but now we need to work with hugging face datasets. also, can we save the tokenized datasets somewhere so that we don't have to tokenize everything again every time we restart the runtime or train another model with the same tokenizer?
+
+answer:
+Create src/dataset.py. We can use DatasetDict to store our splits and reuse the existing tokenize_batch function.
+import pandas as pdfrom pathlib import Pathfrom datasets import Dataset, DatasetDict, load_from_diskfrom src.preprocessing import tokenize_batchdef create_datasets(splits, sources):    datasets = DatasetDict()    for split in ("train", "val", "holdout"):        df = pd.concat([splits[f"{source}_{split}"].assign(source=source) for source in sources])        df = df.rename_axis("row_id").reset_index()        df["text_id"] = df["source"] + "_" + df["row_id"].astype(str)        datasets[split] = Dataset.from_pandas(df, preserve_index=False)    return datasetsdef tokenize_datasets(datasets, tokenizer, label_to_id, max_length):    result = DatasetDict()    for split, dataset in datasets.items():        tokenized = dataset.map(            tokenize_batch, batched=True,            fn_kwargs={"tokenizer": tokenizer, "label_to_id": label_to_id,                       "max_length": max_length, "strict": split == "train"}        )        print(f"{split}: {tokenized['valid'].count(False):,} alignment failures")        if split == "train":            tokenized = tokenized.filter(lambda row: row["valid"])        result[split] = tokenized    return resultdef prepare_labeling_dataset(df, tokenizer, label_to_id, max_length):
+
+
+
+We preserve the original splits and remove alignment failures only from the training set to keep evaluation consistent across experiments.
+
+The last function allows us to reuse tokenized datasets stored on Google Drive. We should use a separate cache path for each tokenizer, dataset version, source combination and maximum sequence length to avoid loading incompatible data.
+
+prompt:
+here's our preprocessing.py from a3. we need to adapt it for hugging face tokenizers instead of our custom bpe tokenizer.
+
+let's keep the existing logic for converting spans to bio labels, but return label ids directly and handle special tokens with -100. i want to keep strict alignment for training, but not exclude samples with partial alignment from our validation sets.
+
+also, let's implement batch tokenization for hugging face datasets and a separate function to evaluate pretrained tokenizers before training. i want to check token lengths, unknown tokens and how well the tokens align with our annotated spans
+
+answer:
+We can preserve the existing data cleaning functions, bio_to_spans and serialize_spans from A3.
+
+First, adapt spans_to_bio to return integer labels, ignore special tokens and make strict alignment configurable.
+def spans_to_bio(offsets, spans, label_to_id, strict=True):    labels = [label_to_id["O"] if a < b else -100 for a, b in offsets]    for start, end in spans:        indices = [i for i, (a, b) in enumerate(offsets) if a < b and a < end and b > start]        if not indices:            raise ValueError(f"No tokens for span {(start, end)}")        if strict and (offsets[indices[0]][0] != start or offsets[indices[-1]][1] != end):            raise ValueError(f"Partial alignment for span {(start, end)}")        labels[indices[0]] = label_to_id["B-LOC"]        for i in indices[1:]:            labels[i] = label_to_id["I-LOC"]    return labels
+
+
+
+Replace the previous prepare_bio_data function with batch tokenization compatible with Hugging Face's Dataset.map.
+def tokenize_batch(batch, tokenizer, label_to_id, max_length, strict=True):    encoding = tokenizer(batch["text"], truncation=True, max_length=max_length, return_offsets_mapping=True)    labels = []    valid = []    for offsets, raw in zip(encoding["offset_mapping"], batch["loc_markers"]):        spans = parse_spans(raw)        try:            if not has_pair_shape(spans):                raise ValueError("Invalid spans")            labels.append(spans_to_bio(offsets, spans, label_to_id, strict=strict))            valid.append(True)        except ValueError:            labels.append([-100] * len(offsets))            valid.append(False)    encoding["labels"] = labels    encoding["valid"] = valid    return encoding
+
+
+
+Instead of immediately dropping problematic samples, we mark them as invalid and handle filtering separately during dataset preparation.
+
+Finally, add a tokenizer evaluation function.
+import numpy as npimport pandas as pdfrom collections import Counterfrom src.eda_scan import has_pair_shapedef evaluate_tokenizer(tokenizer, datasets, max_length=512):    results = {}    for name, df in datasets.items():        lengths = []        unknown = 0        alignment = Counter()        for row in df.itertuples():            encoding = tokenizer(row.text, return_offsets_mapping=True, truncation=False, verbose=False)            ids = encoding["input_ids"]            offsets = encoding["offset_mapping"]            lengths.append(len(ids))            unknown += ids.count(tokenizer.unk_token_id)            if hasattr(row, "loc_markers"):                spans = parse_spans(row.loc_markers)                if not has_pair_shape(spans):                    continue                for start, end in spans:                    overlapping = [(a, b) for a, b in offsets if a < b and a < end and b > start]                    if not overlapping:                        alignment["missing"] += 1                    elif overlapping[0][0] == start and overlapping[-1][1] == end:                        alignment["exact"] += 1                    else:                        alignment["partial"] += 1
+
+
+
+We disable truncation during tokenizer evaluation to measure actual sequence lengths and determine how many texts exceed the selected maximum length.
+
+Note that disabling strict alignment allows partial alignment, but spans without overlapping tokens still produce alignment failures.
+
+
+prompt:
+here's our previous modeling.py from a3. let's adapt it for transformers. i want to use a pretrained encoder and weighted pooling of the last 4 hidden layers, where the weights are trainable.
+
+let's also make the number of unfrozen encoder layers configurable. we are using hugging face trainer this time, so make sure the model is compatible with it and supports gradient checkpointing.
+
+answer:
+We can use AutoModel to load the pretrained encoder and implement weighted layer pooling as a separate module.
+import torchimport torch.nn as nnfrom transformers import AutoModelfrom transformers.modeling_outputs import TokenClassifierOutputclass WeightedLayerPooling(nn.Module):    def __init__(self, num_layers=4):        super().__init__()        self.num_layers = num_layers        self.weights = nn.Parameter(torch.zeros(num_layers))    def forward(self, hidden_states):        layers = torch.stack(hidden_states[-self.num_layers:])        weights = torch.softmax(self.weights, dim=0).to(layers.dtype)        return (layers * weights[:, None, None, None]).sum(dim=0)
+
+
+
+The pooling weights are initialized equally, normalized with softmax and updated during training.
+
+For the NER model, we use a linear classification head on top of the pooled token representations.
+class TransformerNER(nn.Module):    def __init__(self, model_name, num_labels=3, pooling_layers=4, dropout=0.1):        super().__init__()        self.encoder = AutoModel.from_pretrained(model_name)        self.pooling = WeightedLayerPooling(pooling_layers)        self.dropout = nn.Dropout(dropout)        self.classifier = nn.Linear(self.encoder.config.hidden_size, num_labels)        self.loss_fn = nn.CrossEntropyLoss(ignore_index=-100)    def forward(self, input_ids, attention_mask=None, labels=None):        outputs = self.encoder(            input_ids=input_ids,            attention_mask=attention_mask,            output_hidden_states=True        )        hidden = self.pooling(outputs.hidden_states)        hidden = self.dropout(hidden)        logits = self.classifier(hidden)        loss = None        if labels is not None:            loss = self.loss_fn(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))        return TokenClassifierOutput(loss=loss, logits=logits)    def freeze_encoder(self, trainable_layers):        layers = self.encoder.encoder.layer        if not 0 <= trainable_layers <= len(layers):            raise ValueError("Invalid number of trainable layers")        self.encoder.requires_grad_(False)        if trainable_layers > 0:            for layer in layers[-trainable_layers:]:                layer.requires_grad_(True)
+
+
+
+The model preserves our three BIO classes and uses cross-entropy loss, ignoring tokens labeled with -100.
+
+The freeze_encoder method freezes the entire encoder and then unfreezes only the specified number of final layers. The pooling weights and classification head remain trainable.
+
+Returning TokenClassifierOutput makes the model compatible with Hugging Face Trainer. The layer-freezing implementation assumes a BERT-like encoder structure.
+
+
+prompt:
+here's our metrics.py from a3. let's adapt it for our new pipeline with hugging face trainer. i want to keep the original competition metric unchanged, but simplify the other functions so that they work directly with lists of gold and predicted locations.
+
+also, let's calculate all metrics separately for ukrainian and russian data, not just f1 as we did in a3. and add entity-level metrics based on bio labels using seqeval.
+
+answer:
+We can keep hard_processing and comp_metric unchanged and adapt the remaining functions.
+
+First, extend the previous location_errors function to also return true positives.
+def compare_locations(gold, predicted):    gold = {hard_processing(x) for x in gold}    predicted = {hard_processing(x) for x in predicted}    return {        "true_positives": gold & predicted,        "false_positives": predicted - gold,        "false_negatives": gold - predicted    }
+
+
+
+Then adapt the previous prediction_metrics function to reuse this comparison logic.
+def compute_kaggle_metrics(y_true, y_pred):    tp, fp, fn = 0, 0, 0    for gold, predicted in zip(y_true, y_pred):        comparison = compare_locations(gold, predicted)        tp += len(comparison["true_positives"])        fp += len(comparison["false_positives"])        fn += len(comparison["false_negatives"])    precision = tp / (tp + fp) if tp + fp else float(tp + fn == 0)    recall = tp / (tp + fn) if tp + fn else 1.0    return {        "f1": comp_metric(y_true, y_pred),        "precision": precision,        "recall": recall,        "TP": tp,        "FP": fp,        "FN": fn    }
+
+
+
+Replace competition_scores with a simpler function that calculates the same set of metrics for each language and the combined dataset.
+def compute_kaggle_metrics_by_source(y_true, y_pred, sources):    results = {"combined": compute_kaggle_metrics(y_true, y_pred)}    for source in sorted(set(sources)):        indices = [i for i, s in enumerate(sources) if s == source]        results[source] = compute_kaggle_metrics([y_true[i] for i in indices], [y_pred[i] for i in indices])    return results
+
+
+
+Finally, add entity-level evaluation using seqeval.
+from seqeval.metrics import f1_score, precision_score, recall_scoredef compute_bio_metrics(y_true, y_pred):    return {        "entity_f1": f1_score(y_true, y_pred, zero_division=0),        "entity_precision": precision_score(y_true, y_pred, zero_division=0),        "entity_recall": recall_score(y_true, y_pred, zero_division=0)    }
+
+
+
+This gives us two complementary evaluation approaches:
+- Kaggle metrics: evaluate extracted location strings using the official competition metric.
+- BIO metrics: evaluate entities based on their predicted boundaries and BIO labels.
+We preserve comparability with A3 while making evaluation independent of the previous RNN-specific records and predictions structure.
+
+prompt:
+how can we use different learning rates for the encoder and the classification head with hugging face trainer? i also want to use layer-wise learning rate decay, so that the earlier encoder layers have smaller learning rates.
+
+let's implement this in a separate function in src, take all the hyperparameters from our config and reuse trainer's logic for determining which parameters should have weight decay
+
+
+answer:
+Create src/optimization.py with a function that groups trainable parameters according to their learning rate and weight decay.
+import torchdef build_optimizer(trainer, config):    model = trainer.model    decay_names = set(trainer.get_decay_parameter_names(model))    groups = {}    num_layers = len(model.encoder.encoder.layer)    for name, param in model.named_parameters():        if not param.requires_grad:            continue        if name.startswith("encoder.encoder.layer."):            layer_id = int(name.split(".")[3])            depth = num_layers - 1 - layer_id            lr = config["encoder_lr"] * config["layer_lr_decay"] ** depth        else:            lr = config["head_lr"]        wd = config["weight_decay"] if name in decay_names else 0.0        groups.setdefault((lr, wd), []).append(param)    return torch.optim.AdamW([        {"params": params, "lr": lr, "weight_decay": wd}        for (lr, wd), params in groups.items()    ])
+
+
+
+This implementation:
+- Excludes frozen parameters from the optimizer.
+- Applies progressively smaller learning rates to earlier encoder layers.
+- Uses a separate learning rate for the classification head and weighted pooling parameters.
+- Reuses Trainer's weight decay rules.
+- Groups parameters with identical learning rates and weight decay values.
+After initializing the Trainer, we can assign the optimizer:
+trainer.optimizer = build_optimizer(trainer, config)
+
+
+
+The implementation assumes a BERT-like encoder structure and that encoder parameters outside the transformer layers remain frozen.
+
+
+prompt:
+let's make our experiment setup more reproducible. i want to set the seed from our config, generate a unique run id that includes the main experiment parameters and create separate directories for local outputs and checkpoint backups on google drive.
+
+
+answer:
+We can use the existing configuration dictionary as the single source of experiment parameters.
+
+First, set the random seed:
+set_seed(config["seed"])
+
+
+
+Then create a unique experiment identifier using the model name, number of trainable encoder layers, training subset size and UTC timestamp.
+run_id = f"{config['model']}_L{config['trainable_encoder_layers']}_sub{config['train_subset']//1000}k_" + pd.Timestamp.now(tz="UTC").strftime("%Y%m%dT%H%M%S%fZ")run_dir = root / "outputs" / run_idbackup_dir = checkpoint_backup_root / run_idmanifest_path = splits_dir / f"{config['manifest_name']}.parquet"run_dir.mkdir(parents=True, exist_ok=False)backup_dir.mkdir(parents=True, exist_ok=True)print("Run:", run_id)print("Local directory:", run_dir)print("Backup directory:", backup_dir)
+
+
+
+This setup allows us to:
+- Identify experiments without manually naming each run.
+- Keep checkpoints and outputs from different experiments separate.
+- Preserve important artifacts on Google Drive after runtime disconnection.
+- Track which validation manifest was used.
+- Reuse the same notebook for different configurations.
+For example, the run identifier will have the following structure:
+xlm_roberta_large_L16_sub200k_20261129T141618664538Z
+
+
+Using exist_ok=False for the local output directory prevents accidentally reusing an existing experiment directory.
+
+The run ID assumes that train_subset is a numeric value. Setting the seed improves reproducibility but does not guarantee fully deterministic GPU training.
+
+promopt:
+
+let's use the original pretrained tokenizer and our functions from src to prepare the datasets. also, help me organize tokenization caching on google drive so that we can reuse tokenized data across experiments without mixing different dataset versions or tokenization settings.
+
+answer:
+First, load the original pretrained tokenizer using the model name from our config. We need a fast tokenizer because our BIO label alignment relies on character-level offset mapping.
+tokenizer = AutoTokenizer.from_pretrained(config["model_name"], use_fast=True)print("Tokenizer:", type(tokenizer).__name__)print("Vocabulary size:", len(tokenizer))print("Maximum sequence length:", tokenizer.model_max_length)print("Fast tokenizer:", tokenizer.is_fast)print("Special tokens:", tokenizer.special_tokens_map)
+
+
+
+Then reuse our existing create_datasets function to convert the prepared splits into a Hugging Face DatasetDict.
+datasets = create_datasets(splits, config["sources"])datasets
+
+
+
+For tokenization caching, we should use a shared directory outside individual experiment directories. This allows different training runs to reuse the same tokenized datasets.
+cache_root = checkpoint_backup_root.parent / "tokenized_cache"tokenizer_name = config["model_name"].split("/")[-1]sources = "_".join(config["sources"])annotation = "reannotated" if config["reannotated"] else "original"cache_name = f"{tokenizer_name}_{sources}_{annotation}_{config['manifest_name']}_{config['max_length']}_{config['tokenization_version']}"cache_path = cache_root / cache_nametokenized_datasets = load_or_tokenize_datasets(datasets, tokenizer, config["label_to_id"], config["max_length"], cache_path)tokenized_datasets
+
+
+
+The cache name includes:
+- Pretrained tokenizer name.
+- Selected languages.
+- Original or reannotated dataset.
+- Validation manifest version.
+- Maximum sequence length.
+- Tokenization implementation version.
+If a matching cache already exists, our load_or_tokenize_datasets function loads it directly. Otherwise, it performs tokenization and saves the result for future experiments.
+
+Changing training hyperparameters such as learning rate, dropout or batch size does not require tokenizing the data again.
+
+Make sure to update tokenization_version whenever the tokenization logic or BIO label mapping changes, since the cache name does not independently track these changes.
+
+
+prompt:
+let's initialize our model using the config and the class we already have in src. also, i want to check how many parameters are actually trainable after freezing the encoder layers.
+
+
+answer:
+We can reuse our TransformerNER class and pass all architecture parameters directly from the configuration.
+model = TransformerNER(    model_name=config["model_name"],    num_labels=len(config["label_to_id"]),    pooling_layers=config["pooling_layers"],    dropout=config["dropout"]).to(device)model.freeze_encoder(config["trainable_encoder_layers"])
+
+
+
+The freeze_encoder method freezes the pretrained encoder and unfreezes only the specified number of final transformer layers. The weighted pooling parameters and classification head remain trainable.
+
+To verify that freezing works correctly, calculate the total number of parameters and the number of parameters that require gradients.
+total_params = sum(p.numel() for p in model.parameters())trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)print(f"Total parameters: {total_params:,}")print(f"Trainable parameters: {trainable_params:,}")print(f"Trainable share: {trainable_params / total_params:.2%}")
+
+
+
+This allows us to compare the number of trainable parameters across experiments with different numbers of unfrozen encoder layers.
+
+The UNEXPECTED warnings for lm_head parameters are expected because we are loading the pretrained encoder without its original masked language modeling head. We use our own BIO classification head instead.
+
+
+prompt:
+here's our experiment_tracking.py from a3. let's adapt it for hugging face trainer since we are no longer using a manual training loop. i want to keep our existing wandb setup and reproducibility logic, but remove the functions that trainer already handles. also, we have a separate wandb project for a4 now, and our checkpoints are stored as directories rather than single files.
+
+answer:
+Most of the experiment tracking logic from A3 can be reused. We only need to adapt the parts related to the training loop, metric logging and checkpoint format.
+
+First, update the default W&B project:
+DEFAULT_ENTITY = "daldoshyna-kyiv-school-of-economics"DEFAULT_PROJECT = "ua-location-ner-transformers"
+
+
+
+Also, change the default validation version in start_run from "v1" to "v2".
+
+Since Hugging Face Trainer handles training metric logging, replace the previous epoch-based metric definitions in start_run with:
+run.define_metric("train/global_step")run.define_metric("*", step_metric="train/global_step")return run
+
+
+
+This allows us to use Trainer's global training step as the x-axis for training and evaluation curves instead of logging metrics manually after each epoch.
+
+Next, adapt log_checkpoint to support both individual checkpoint files and Hugging Face checkpoint directories.
+def log_checkpoint(run, path, *, artifact_name=None, metadata=None):    checkpoint = Path(path)    if not checkpoint.exists():        raise FileNotFoundError(checkpoint)    model = str(run.config.get("model", "model")).lower()    default_name = f"{model}-{run.id}-best"    name = re.sub(r"[^A-Za-z0-9_.-]", "-", artifact_name or default_name)    artifact = wandb.Artifact(name=name, type="model", metadata=dict(metadata or {}))    if checkpoint.is_dir():        artifact.add_dir(str(checkpoint))    else:        artifact.add_file(str(checkpoint))    run.log_artifact(artifact)    run.summary["best/checkpoint_artifact"] = name    run.summary["best/checkpoint_local"] = str(checkpoint)
+
+
+
+In finish_run, change the default selection metric to:
+selection_metric: str = "f1"
+
+
+
+We can also remove the following components from the previous implementation:
+- log_epoch — Trainer handles training and evaluation metric logging through its W&B integration.
+- EarlyStopping — we can use Hugging Face's EarlyStoppingCallback.
+- math and dataclasses imports — no longer needed after removing these components.
+Keep sha256_file, _git_info, log_evaluation and log_kaggle_result unchanged. We still need them for reproducibility, additional evaluation results and recording public leaderboard scores.
+
+This way, Trainer handles the training process, while our experiment tracking module remains responsible for experiment metadata, final evaluation results, optional checkpoint uploads and Kaggle scores.
+
+Make sure to enable the W&B integration in TrainingArguments and explicitly specify the checkpoint selection metric in the notebook.
